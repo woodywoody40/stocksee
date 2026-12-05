@@ -17,9 +17,22 @@
 -   **前端**: React, TypeScript, Tailwind CSS
 -   **AI 模型**: Google Gemini API (`gemini-2.5-flash`)
 
+## 本機開發
+
+使用 Node.js 22.12 以上版本，在專案根目錄執行：
+
+```sh
+npm ci
+npm run dev
+```
+
+執行 `npm test` 驗證歷史行情查詢，執行 `npm run build` 檢查 TypeScript 型別並產生靜態網站。`npm run preview` 可在本機預覽建置結果；部署目錄為 `dist/`。
+
 ## 🚀 部署與設定
 
 這個專案是一個純前端應用，可以直接部署到任何靜態網站託管服務，例如 Cloudflare Pages, Vercel, 或 Netlify。
+
+行情查詢預設經由專案的 Cloudflare Worker。若使用自有代理，可在建置前設定環境變數 `VITE_MARKET_PROXY_URL` 為支援 `?url=` 參數的 Worker 網址。
 
 ### AI 功能設定
 
@@ -27,6 +40,6 @@
 
 1.  前往 [Google AI Studio](https://aistudio.google.com/app/apikey) 取得您的 API 金鑰。
 2.  將金鑰複製並貼到應用程式「AI 新聞分析」頁面上方的輸入框中。
-3.  點擊「儲存金鑰」。您的金鑰將會被安全地儲存在您的瀏覽器本地儲存空間 (Local Storage) 中，方便您下次使用，不會上傳到任何伺服器。
+3.  點擊「儲存金鑰」。瀏覽器會將金鑰保存在本機的 Local Storage 中，下次開啟時可沿用。使用 AI 功能時，瀏覽器會使用此金鑰向 Google Gemini 發送請求。
 
 **重要提示**: 請妥善保管您的 API 金鑰，不要與他人分享。

@@ -2,13 +2,14 @@
 import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import useLocalStorage from '../hooks/useLocalStorage';
 import { fetchStockData } from '../services/stockService';
-import { getFullStockList } from '../services/stockListService';
-import { Stock, StockListItem } from '../types';
+import { Stock } from '../types';
 import { DEFAULT_STOCKS, REFRESH_INTERVAL } from '../constants';
 import { TW_STOCKS } from '../data/tw_stocks';
 import StockCard from './StockCard';
 import StockModal from './StockModal';
 import SearchBar from './SearchBar';
+
+const SEARCH_PAGE_SIZE = 20;
 
 const LoadingSpinner: React.FC = () => (
     <div className="flex justify-center items-center p-12 space-x-2">
@@ -38,88 +39,53 @@ const MarketView: React.FC<MarketViewProps> = ({ apiKey, onStartAnalysis }) => {
     const [selectedStock, setSelectedStock] = useState<Stock | null>(null);
     const [searchCodes, setSearchCodes] = useState<string[]>([]);
     const [searchTerm, setSearchTerm] = useState<string>('');
-    const [fullStockList, setFullStockList] = useState<StockListItem[]>(TW_STOCKS);
-
-
-    useEffect(() => {
-        const loadFullList = async () => {
-            try {
-                const list = await getFullStockList();
-                setFullStockList(list);
-            } catch (error) {
-                console.warn("Could not load full stock list, search may be incomplete.", error);
-            }
-        };
-        loadFullList();
-    }, []);
-
+    const [searchPage, setSearchPage] = useState(0);
+    const pageCount = Math.ceil(searchCodes.length / SEARCH_PAGE_SIZE);
     const codesToFetch = useMemo(() => {
-        const combined = new Set([...DEFAULT_STOCKS, ...watchlist, ...searchCodes]);
-        return Array.from(combined);
-    }, [watchlist, searchCodes]);
+        if (searchTerm) {
+            const start = searchPage * SEARCH_PAGE_SIZE;
+            return searchCodes.slice(start, start + SEARCH_PAGE_SIZE);
+        }
+        return Array.from(new Set([...DEFAULT_STOCKS, ...watchlist]));
+    }, [searchTerm, searchPage, searchCodes, watchlist]);
 
-    // Effect for user-driven data fetching (initial load, search, watchlist changes)
     useEffect(() => {
         const controller = new AbortController();
-        const loadData = async () => {
-            setIsLoading(true);
-            setError(null);
+        let timer: ReturnType<typeof setTimeout>;
+        setIsLoading(true);
+        setStocks([]);
+        setError(null);
 
-            if (codesToFetch.length === 0) {
-                setStocks([]);
-                setIsLoading(false);
-                return;
-            }
-
+        async function refresh(initial: boolean) {
             try {
-                // The stock service is not yet adapted for AbortController, so we handle cancellation logic here.
-                const data = await fetchStockData(codesToFetch);
-                if (!controller.signal.aborted) {
-                    const sortedData = data.sort((a, b) => codesToFetch.indexOf(a.code) - codesToFetch.indexOf(b.code));
-                    setStocks(sortedData);
+                if (initial || !document.hidden) {
+                    const data = await fetchStockData(codesToFetch, controller.signal);
+                    if (controller.signal.aborted) return;
+                    setStocks(previous => {
+                        const byCode = new Map(previous.map(stock => [stock.code, stock]));
+                        for (const stock of data) byCode.set(stock.code, stock);
+                        return codesToFetch.map(code => byCode.get(code)).filter((s): s is Stock => !!s);
+                    });
+                    setError(null);
                 }
             } catch (err) {
-                 if (!controller.signal.aborted) {
-                    setError('無法獲取股票資料，請稍後再試。');
-                    console.error(err);
-                }
+                if (controller.signal.aborted) return;
+                setError('報價暫時無法更新，將自動重試。');
+                console.error(err);
             } finally {
                 if (!controller.signal.aborted) {
                     setIsLoading(false);
+                    timer = setTimeout(() => refresh(false), REFRESH_INTERVAL);
                 }
             }
-        };
+        }
 
-        loadData();
-
+        void refresh(true);
         return () => {
             controller.abort();
+            clearTimeout(timer);
         };
     }, [codesToFetch]);
-
-    // Effect for background refresh interval
-    useEffect(() => {
-        const intervalId = setInterval(async () => {
-            if (codesToFetch.length === 0 || document.hidden) return;
-            try {
-                const data = await fetchStockData(codesToFetch);
-                const sortedData = data.sort((a, b) => codesToFetch.indexOf(a.code) - codesToFetch.indexOf(b.code));
-                setStocks(currentStocks => {
-                    const newStocksMap = new Map(sortedData.map(s => [s.code, s]));
-                    const currentCodes = currentStocks.map(s => s.code);
-                    const newCodes = sortedData.map(s => s.code);
-                    const allCodes = Array.from(new Set([...currentCodes, ...newCodes]));
-                    
-                    return allCodes.map(code => newStocksMap.get(code) || currentStocks.find(s => s.code === code)).filter(Boolean) as Stock[];
-                });
-            } catch (err) {
-                console.error("Background refresh failed:", err);
-            }
-        }, REFRESH_INTERVAL);
-
-        return () => clearInterval(intervalId);
-    }, [codesToFetch]);
-
 
     const toggleWatchlist = useCallback((code: string) => {
         setWatchlist(prev =>
@@ -129,6 +95,7 @@ const MarketView: React.FC<MarketViewProps> = ({ apiKey, onStartAnalysis }) => {
 
     const handleSearch = useCallback((term: string) => {
         const trimmedTerm = term.trim();
+        setSearchPage(0);
         setSearchTerm(trimmedTerm);
     
         if (!trimmedTerm) {
@@ -139,7 +106,7 @@ const MarketView: React.FC<MarketViewProps> = ({ apiKey, onStartAnalysis }) => {
         const lowerCaseTerm = trimmedTerm.toLowerCase();
     
         // Find codes by matching name, code, or alias from the complete static list
-        const codesFromNameSearch = fullStockList
+        const codesFromNameSearch = TW_STOCKS
             .filter(stock =>
                 // Use case-insensitive includes for all fields for better searchability.
                 stock.name.toLowerCase().includes(lowerCaseTerm) ||
@@ -156,11 +123,10 @@ const MarketView: React.FC<MarketViewProps> = ({ apiKey, onStartAnalysis }) => {
         }
         
         setSearchCodes(Array.from(potentialCodes));
-    }, [fullStockList]);
+    }, []);
 
     const watchlistStocks = stocks.filter(stock => watchlist.includes(stock.code));
     const marketStocks = stocks.filter(stock => DEFAULT_STOCKS.includes(stock.code) && !watchlist.includes(stock.code));
-    const searchResultStocks = searchTerm ? stocks.filter(stock => searchCodes.includes(stock.code)) : [];
 
     const renderStockGrid = (stockList: Stock[]) => (
          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5 gap-5">
@@ -179,7 +145,7 @@ const MarketView: React.FC<MarketViewProps> = ({ apiKey, onStartAnalysis }) => {
 
     return (
         <div className="space-y-12">
-            <SearchBar stockList={fullStockList} onSearch={handleSearch} />
+            <SearchBar stockList={TW_STOCKS} onSearch={handleSearch} />
             {error && <p className="text-center text-positive bg-positive/20 p-3 rounded-lg">{error}</p>}
             
             {isLoading ? (
@@ -189,10 +155,19 @@ const MarketView: React.FC<MarketViewProps> = ({ apiKey, onStartAnalysis }) => {
                     {searchTerm ? (
                         <section>
                             <SectionHeader>搜尋結果</SectionHeader>
-                            {searchResultStocks.length > 0 ? (
-                                renderStockGrid(searchResultStocks)
+                            {stocks.length > 0 ? (
+                                renderStockGrid(stocks)
                             ) : (
-                                <p className="text-secondary-light dark:text-secondary-dark text-center py-8">找不到符合「{searchTerm}」的股票。</p>
+                                <p className="text-secondary-light dark:text-secondary-dark text-center py-8">{searchCodes.length ? '此頁目前沒有可用報價。' : `找不到符合「${searchTerm}」的股票。`}</p>
+                            )}
+                            {pageCount > 1 && (
+                                <nav aria-label="搜尋結果分頁" className="mt-6 flex items-center justify-center gap-4">
+                                    <button disabled={searchPage === 0} onClick={() => setSearchPage(p => p - 1)}
+                                        className="rounded-lg border px-3 py-2 disabled:opacity-40">上一頁</button>
+                                    <span>第 {searchPage + 1} / {pageCount} 頁</span>
+                                    <button disabled={searchPage + 1 >= pageCount} onClick={() => setSearchPage(p => p + 1)}
+                                        className="rounded-lg border px-3 py-2 disabled:opacity-40">下一頁</button>
+                                </nav>
                             )}
                         </section>
                     ) : (

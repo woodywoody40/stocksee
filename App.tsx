@@ -3,7 +3,6 @@ import Header from './components/Header';
 import MarketView from './components/MarketView';
 import AiAnalysisView from './components/AiAnalysisView';
 import { Tab, NewsArticle } from './types';
-import { fetchNewsWithGemini } from './services/geminiService';
 import useLocalStorage from './hooks/useLocalStorage';
 
 
@@ -35,6 +34,7 @@ const App: React.FC = () => {
     setAnalysisArticle(null);
 
     try {
+      const { fetchNewsWithGemini } = await import('./services/geminiService');
       const article = await fetchNewsWithGemini(apiKey, stockName, stockCode);
       setAnalysisArticle(article);
 

@@ -1,5 +1,4 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
-import { analyzeNews } from '../services/geminiService';
 import { AnalysisResult, NewsArticle, NewsSource } from '../types';
 
 const LoadingIcon: React.FC<React.SVGProps<SVGSVGElement>> = ({ className, ...props }) => (
@@ -102,6 +101,7 @@ const AiAnalysisView: React.FC<AiAnalysisViewProps> = ({ analysisTarget, isFetch
         setError(null);
         setResult(null);
         try {
+            const { analyzeNews } = await import('../services/geminiService');
             const analysisResult = await analyzeNews(apiKey, text);
             setResult(analysisResult);
         } catch (err) {

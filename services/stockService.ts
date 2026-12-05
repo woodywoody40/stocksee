@@ -23,7 +23,7 @@ interface TwseStock {
  * @param codes - An array of stock codes to fetch data for.
  * @returns A promise that resolves to an array of Stock objects.
  */
-export const fetchStockData = async (codes: string[]): Promise<Stock[]> => {
+export const fetchStockData = async (codes: string[], signal?: AbortSignal): Promise<Stock[]> => {
     if (codes.length === 0) {
         return [];
     }
@@ -34,7 +34,8 @@ export const fetchStockData = async (codes: string[]): Promise<Stock[]> => {
     const proxyUrl = getProxiedUrl(apiUrl);
 
     try {
-        const response = await fetch(proxyUrl);
+        const timeout = AbortSignal.timeout(15_000);
+        const response = await fetch(proxyUrl, { signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
         if (!response.ok) {
             const errorBody = await response.text();
             console.error(`Proxy request failed with status ${response.status}:`, errorBody.substring(0, 500));
@@ -50,7 +51,10 @@ export const fetchStockData = async (codes: string[]): Promise<Stock[]> => {
             throw new Error("無法解析從證交所收到的資料。 API 可能暫時無法使用。");
         }
 
-        if (!data || !data.msgArray || data.msgArray.length === 0) {
+        if (!Array.isArray(data?.msgArray) || (data.rtcode && data.rtcode !== '0000')) {
+            throw new Error('證交所報價服務暫時無法使用。');
+        }
+        if (data.msgArray.length === 0) {
             return []; // No data for the given codes, not an error.
         }
 
@@ -130,129 +134,100 @@ export const fetchStockData = async (codes: string[]): Promise<Stock[]> => {
         return Array.from(uniqueStockMap.values()).map(({ hasRealPrice, ...stock }) => stock);
 
     } catch (error) {
+        if (signal?.aborted) throw error;
         console.error("Failed to fetch real stock data via CORS proxy:", error);
         throw new Error("無法從台灣證券交易所獲取即時資料。這可能是暫時性網路問題或 CORS Proxy 服務不穩定所致。");
     }
 };
 
 
-/**
- * Fetches historical daily stock data for the last ~3 years for technical analysis.
- * It tries fetching from TSE, OTC, and Emerging markets in sequence to find data.
- * @param code - The stock code.
- * @returns A promise that resolves to an array of HistoricalDataPoint objects.
- */
-export const fetchHistoricalData = async (code: string): Promise<HistoricalDataPoint[]> => {
+interface HistoryResponse {
+    stat?: string;
+    data?: unknown[];
+    tables?: { data?: unknown[] }[];
+}
+
+function tpexRows(json: HistoryResponse): unknown[] {
+    const rows = json.tables?.[0]?.data;
+    if (!Array.isArray(rows)) throw new Error('櫃買中心歷史資料格式異常。');
+    return rows;
+}
+
+const sources = [
+    {
+        getUrl: (year: number, month: string, code: string) => `https://www.twse.com.tw/exchangeReport/STOCK_DAY?response=json&date=${year}${month}01&stockNo=${code}`,
+        getData: (json: HistoryResponse) => json.stat === 'OK' && Array.isArray(json.data) ? json.data : [],
+        priceIndex: 6,
+    },
+    {
+        getUrl: (year: number, month: string, code: string) => `https://www.tpex.org.tw/www/zh-tw/afterTrading/tradingStock?code=${code}&date=${year}/${month}/01&response=json`,
+        getData: tpexRows,
+        priceIndex: 6,
+    },
+    {
+        getUrl: (year: number, month: string, code: string) => `https://www.tpex.org.tw/www/zh-tw/emerging/historical?type=Monthly&code=${code}&date=${year}/${month}/01&response=json`,
+        getData: tpexRows,
+        priceIndex: 5, // Weighted average trading price.
+    },
+];
+
+// Share successful monthly responses between sparklines and the detail chart.
+const months = new Map<string, { rows: unknown[]; expires: number }>();
+const pendingMonths = new Map<string, Promise<unknown[]>>();
+
+function loadMonth(url: string, getRows: (json: HistoryResponse) => unknown[]): Promise<unknown[]> {
+    const cached = months.get(url);
+    if (cached && cached.expires > Date.now()) return Promise.resolve(cached.rows);
+    const pending = pendingMonths.get(url);
+    if (pending) return pending;
+
+    const request = fetch(getProxiedUrl(url), { signal: AbortSignal.timeout(15_000) }).then(async response => {
+        if (!response.ok) throw new Error('歷史股價服務暫時無法使用。');
+        const rows = getRows(await response.json());
+        months.delete(url);
+        if (months.size >= 512) months.delete(months.keys().next().value!);
+        months.set(url, { rows, expires: Date.now() + 5 * 60_000 });
+        return rows;
+    }).finally(() => pendingMonths.delete(url));
+    pendingMonths.set(url, request);
+    return request;
+}
+
+export async function fetchHistoricalData(code: string, monthCount: 2 | 36 = 36, signal?: AbortSignal): Promise<HistoricalDataPoint[]> {
     const today = new Date();
-    // Fetch data for the current month and the previous 35 months to ensure we have enough
-    // data for weekly/monthly charts (approx. 3 years).
-    const dates: Date[] = [];
-    for (let i = 0; i < 36; i++) {
-        dates.push(new Date(today.getFullYear(), today.getMonth() - i, 1));
-    }
-
-    // Define the different data sources and their properties.
-    const sources = {
-        TSE: {
-            getUrl: (year: number, month: string) => `https://www.twse.com.tw/exchangeReport/STOCK_DAY?response=json&date=${year}${month}01&stockNo=${code}`,
-            getData: (json: any) => (json.stat === "OK" && Array.isArray(json.data) ? json.data : []),
-            getClosePriceIndex: () => 6,
-        },
-        OTC: {
-            getUrl: (rocYear: number, month: string) => `https://www.tpex.org.tw/web/stock/aftertrading/daily_trading_info/st43_result.php?l=zh-tw&d=${rocYear}/${month}&stkno=${code}`,
-            getData: (json: any) => (Array.isArray(json.aaData) ? json.aaData : []),
-            getClosePriceIndex: () => 6,
-        },
-        EMERGING: {
-            getUrl: (rocYear: number, month: string) => `https://www.tpex.org.tw/web/stock/emergingstock/historical/daily/EMDaily_result.php?l=zh-tw&d=${rocYear}/${month}&stkno=${code}`,
-            getData: (json: any) => (Array.isArray(json.aaData) ? json.aaData : []),
-            // Emerging market uses weighted average price as there is no "closing" price.
-            getClosePriceIndex: () => 4,
-        }
-    };
-
-    let rawData: any[] = [];
-    let sourceKey: keyof typeof sources | null = null;
-
-    try {
-        // Sequentially try to fetch data from each source.
-        for (const key of Object.keys(sources) as Array<keyof typeof sources>) {
-            sourceKey = key;
-            const currentSource = sources[sourceKey];
-
-            const urls = dates.map(date => {
+    const dates = Array.from({ length: monthCount }, (_, offset) =>
+        new Date(today.getFullYear(), today.getMonth() - offset, 1)
+    );
+    let failed = false;
+    for (const source of sources) {
+        const points = new Map<string, HistoricalDataPoint>();
+        for (let start = 0; start < dates.length; start += 4) {
+            signal?.throwIfAborted();
+            const batch = dates.slice(start, start + 4).map(date => {
                 const year = date.getFullYear();
-                const month = (date.getMonth() + 1).toString().padStart(2, '0');
-                const rocYear = year - 1911;
-                return currentSource.getUrl(sourceKey === 'TSE' ? year : rocYear, month);
+                const month = String(date.getMonth() + 1).padStart(2, '0');
+                return loadMonth(source.getUrl(year, month, code), source.getData);
             });
-
-            const responses = await Promise.all(urls.map(url => fetch(getProxiedUrl(url))));
-            let combinedData: any[] = [];
-
-            for (const response of responses) {
-                if (response.ok) {
-                    const responseText = await response.text();
-                    try {
-                        const json = JSON.parse(responseText);
-                        combinedData.push(...currentSource.getData(json));
-                    } catch (e) {
-                        console.warn(`Failed to parse historical data for ${sourceKey}. URL: ${response.url}, Body:`, responseText.substring(0, 200));
+            const results = await Promise.allSettled(batch);
+            signal?.throwIfAborted();
+            for (const result of results) {
+                if (result.status === 'rejected') {
+                    failed = true;
+                    continue;
+                }
+                for (const row of result.value) {
+                    if (!Array.isArray(row)) continue;
+                    const date = String(row[0]).trim();
+                    const close = Number(String(row[source.priceIndex]).replace(/,/g, ''));
+                    if (/^\d{2,3}\/\d{2}\/\d{2}$/.test(date) && Number.isFinite(close) && close > 0) {
+                        points.set(date, { date, close });
                     }
                 }
             }
-
-            if (combinedData.length > 0) {
-                rawData = combinedData;
-                break; // Found data, stop searching.
-            } else {
-                sourceKey = null; // Reset if no data found.
-            }
         }
-
-        if (rawData.length === 0 || !sourceKey) {
-            throw new Error('No historical data found from TSE, OTC, or Emerging sources.');
+        if (points.size) {
+            return [...points.values()].sort((a, b) => b.date.localeCompare(a.date, 'en', { numeric: true }));
         }
-
-        const closePriceIndex = sources[sourceKey].getClosePriceIndex();
-        const historicalPoints: HistoricalDataPoint[] = rawData
-            .map(item => {
-                if (Array.isArray(item) && item.length > closePriceIndex) {
-                    const date = item[0]?.trim();
-                    const closePriceStr = item[closePriceIndex];
-                    if (date && typeof closePriceStr === 'string') {
-                        return {
-                            date: date,
-                            close: parseFloat(closePriceStr.trim().replace(/,/g, '')),
-                        };
-                    }
-                }
-                return null;
-            })
-            .filter((point): point is HistoricalDataPoint => point !== null && point.date != null && !isNaN(point.close) && point.close > 0);
-
-        if (historicalPoints.length === 0) {
-            throw new Error('Could not parse any valid historical data points from the API response.');
-        }
-
-        // De-duplicate and sort the data.
-        const uniquePoints = Array.from(new Map(historicalPoints.map(p => [p.date, p])).values());
-
-        uniquePoints.sort((a, b) => {
-            // Dates are in ROC format (e.g., "113/05/22").
-            const dateA = new Date(a.date.replace(/(\d+)\/(\d+)\/(\d+)/, (_, y, m, d) => `${parseInt(y) + 1911}-${m}-${d}`));
-            const dateB = new Date(b.date.replace(/(\d+)\/(\d+)\/(\d+)/, (_, y, m, d) => `${parseInt(y) + 1911}-${m}-${d}`));
-            return dateB.getTime() - dateA.getTime();
-        });
-
-        // Return up to 3 years of trading days of data.
-        return uniquePoints.slice(0, 365 * 3);
-
-    } catch (error) {
-        console.error(`Failed to fetch or parse historical data for ${code}:`, error);
-        if (error instanceof Error && error.message.includes('No historical data found')) {
-            throw new Error("無法從上市、上櫃或興櫃市場獲取此股票的歷史股價資料。");
-        }
-        throw new Error("無法獲取歷史股價資料。");
     }
-};
+    throw new Error(failed ? '無法獲取歷史股價資料。' : '無法從上市、上櫃或興櫃市場獲取此股票的歷史股價資料。');
+}

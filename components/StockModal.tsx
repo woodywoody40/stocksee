@@ -1,6 +1,5 @@
 import React, { useEffect, useState, useCallback, useMemo } from 'react';
 import { Stock, HistoricalDataPoint, FinancialAnalysis } from '../types';
-import { getAIFinancialAnalysis } from '../services/geminiService';
 import { fetchHistoricalData } from '../services/stockService';
 import { aggregateToWeekly, aggregateToMonthly } from '../utils/technicalAnalysis';
 import StockChart from './StockChart';
@@ -102,13 +101,15 @@ const StockModal: React.FC<StockModalProps> = ({ stock, apiKey, onClose, onStart
     }, [handleClose]);
     
     useEffect(() => {
+        const controller = new AbortController();
         const loadHistoricalData = async () => {
             setIsHistoryLoading(true);
             setHistoryError(null);
             setFullHistoricalData(null);
             try {
-                const data = await fetchHistoricalData(stock.code);
-                 const todayPoint: HistoricalDataPoint = {
+                const data = await fetchHistoricalData(stock.code, 36, controller.signal);
+                if (controller.signal.aborted) return;
+                const todayPoint: HistoricalDataPoint = {
                     date: new Date().toLocaleDateString('zh-TW', { year: 'numeric', month: '2-digit', day: '2-digit' }).replace(/(\d+)\/(\d+)\/(\d+)/, (_, y, m, d) => `${y-1911}/${m}/${d}`), // Format to ROC
                     close: stock.price,
                 };
@@ -117,16 +118,18 @@ const StockModal: React.FC<StockModalProps> = ({ stock, apiKey, onClose, onStart
                 setFullHistoricalData(combinedData);
 
             } catch (err) {
-                 if (err instanceof Error) {
+                if (controller.signal.aborted) return;
+                if (err instanceof Error) {
                     setHistoryError(err.message);
                 } else {
                     setHistoryError('獲取歷史資料時發生未知錯誤。');
                 }
             } finally {
-                setIsHistoryLoading(false);
+                if (!controller.signal.aborted) setIsHistoryLoading(false);
             }
         };
         loadHistoricalData();
+        return () => controller.abort();
     }, [stock.code, stock.price]);
 
     const chartData = useMemo(() => {
@@ -171,6 +174,7 @@ const StockModal: React.FC<StockModalProps> = ({ stock, apiKey, onClose, onStart
             setIsFinancialsLoading(true);
             setFinancialsError(null);
             try {
+                const { getAIFinancialAnalysis } = await import('../services/geminiService');
                 const analysis = await getAIFinancialAnalysis(apiKey, stock.name, stock.code);
                 setFinancialAnalysis(analysis);
             } catch (err) {

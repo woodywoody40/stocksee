@@ -32,51 +32,31 @@ const StockCard: React.FC<StockCardProps> = ({ stock, isWatched, onToggleWatchli
     const [isChartLoading, setIsChartLoading] = useState(true);
 
     useEffect(() => {
-        let isMounted = true;
+        const controller = new AbortController();
         const loadChartData = async () => {
             if (!stock.code) return;
 
-            // Only show loader on initial fetch or code change, not price update
-            if (chartData.length === 0) setIsChartLoading(true);
-
+            setIsChartLoading(true);
             try {
-                // fetchHistoricalData returns data sorted from newest to oldest.
-                // We cache this in a way or just trust the memo? 
-                // Getting history every few seconds is bad.
-                // Let's rely on the parent or just fetch once per code mount.
-                const history = await fetchHistoricalData(stock.code);
-
-                if (!isMounted) return;
-
-                // We want a 7-day trend, so we take the last 6 closing prices plus today's price.
-                const last6DaysData = history.slice(0, 6);
-
-                // Reverse the array to plot from oldest to newest.
-                last6DaysData.reverse();
-
-                const historicalPrices = last6DaysData.map(d => d.close);
-
-                setChartData(historicalPrices);
+                const history = await fetchHistoricalData(stock.code, 2, controller.signal);
+                if (!controller.signal.aborted) setChartData(history.slice(0, 6).reverse().map(day => day.close));
             } catch (error) {
+                if (controller.signal.aborted) return;
                 console.error(`Failed to load chart data for ${stock.code}:`, error);
-                if (isMounted) {
-                    setChartData([stock.yesterdayPrice].filter(p => p > 0));
-                }
+                setChartData([]);
             } finally {
-                if (isMounted) {
+                if (!controller.signal.aborted) {
                     setIsChartLoading(false);
                 }
             }
         };
 
-        // Only fetch history if we don't have it or code changed.
-        // We do NOT want to fetch history every time price updates.
         loadChartData();
 
         return () => {
-            isMounted = false;
+            controller.abort();
         };
-    }, [stock.code]); // Only strictly fetch history when code changes
+    }, [stock.code]);
 
     // Combine historical data with current price for display
     // This runs fast on every price update without async fetching
